@@ -33,7 +33,7 @@ const io = new Server(server, {
 });
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 
 // Rota de Health Check
 app.get('/', (req, res) => {
@@ -61,16 +61,16 @@ async function setOfflineUser(userId, ioInstance, isAgent = false) {
 
         if (user.studio) {
             const totalAgentSockets = Array.from(agentActiveSockets.values()).reduce((acc, set) => acc + set.size, 0);
-            if (totalAgentSockets > 0) return; 
+            if (totalAgentSockets > 0) return;
         }
 
         await User.findByIdAndUpdate(uIdStr, { isOnline: false, lastSeen });
         const formattedLastSeen = lastSeen.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
         if (user.studio) {
-            ioInstance.emit('support_status', { 
-                userId: uIdStr, 
-                isOnline: false, 
+            ioInstance.emit('support_status', {
+                userId: uIdStr,
+                isOnline: false,
                 lastSeen: formattedLastSeen,
                 agentName: "",
                 agentAvatar: ""
@@ -129,9 +129,9 @@ io.on('connection', (socket) => {
                 const adminUser = await User.findById(uIdStr);
                 if (adminUser && adminUser.studio) {
                     await User.findByIdAndUpdate(uIdStr, { isOnline: true });
-                    io.emit('support_status', { 
-                        userId: uIdStr, 
-                        isOnline: true, 
+                    io.emit('support_status', {
+                        userId: uIdStr,
+                        isOnline: true,
                         lastSeen: "",
                         agentName: adminUser.name,
                         agentAvatar: adminUser.avatar
@@ -151,9 +151,9 @@ io.on('connection', (socket) => {
 
     socket.on('user_typing', (data) => {
         if (data && data.userId) {
-            const payload = { 
-                userId: data.userId.toString(), 
-                isTyping: Boolean(data.isTyping) 
+            const payload = {
+                userId: data.userId.toString(),
+                isTyping: Boolean(data.isTyping)
             };
             io.to('admin_support_room').emit('user_typing', payload);
             io.to('admin_support_room').emit('typing_status', payload);
@@ -162,8 +162,8 @@ io.on('connection', (socket) => {
 
     socket.on('support_typing', (data) => {
         if (data && data.userId) {
-            io.to(`user_${data.userId}`).emit('support_typing', { 
-                userId: data.userId.toString(), 
+            io.to(`user_${data.userId}`).emit('support_typing', {
+                userId: data.userId.toString(),
                 isTyping: Boolean(data.isTyping),
                 name: data.name || "Suporte Cine GO!"
             });
@@ -442,15 +442,15 @@ app.post('/register', async (req, res) => {
         const hash = await bcrypt.hash(password, 10);
         const recoveryCode = await createUniqueRecoveryCode();
 
-        const user = await User.create({ 
-            email: cleanEmail, 
-            password: hash, 
-            name, 
-            avatar, 
-            plan, 
-            studio: false, 
-            recoveryCode, 
-            profile 
+        const user = await User.create({
+            email: cleanEmail,
+            password: hash,
+            name,
+            avatar,
+            plan,
+            studio: false,
+            recoveryCode,
+            profile
         });
 
         return res.json({
@@ -902,6 +902,21 @@ async function checkAdminPermission(userId) {
     return admin && admin.studio === true;
 }
 
+const requireStudioAdmin = async (req, res, next) => {
+    try {
+        const isAdmin = await checkAdminPermission(req.userId);
+        if (!isAdmin) {
+            return res.status(403).json({
+                error: 'Acesso negado: Apenas usuários com permissão Studio/Admin podem acessar esta rota.'
+            });
+        }
+        next();
+    } catch (err) {
+        console.error('[STUDIO ADMIN MIDDLEWARE ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao verificar permissão administrativa.' });
+    }
+};
+
 const handleGetAdminUsers = async (req, res) => {
     try {
         const isAdmin = await checkAdminPermission(req.userId);
@@ -1137,14 +1152,17 @@ app.get('/support/admin/chats', auth, async (req, res) => {
         }
 
         const chats = await SupportMessage.aggregate([
-            { $sort: { createdAt: -1 } }, {$group: {
+            { $sort: { createdAt: -1 } },
+            {
+                $group: {
                     _id: "$userId",
                     lastMessage: { $first: "$message" },
                     lastMessageDate: { $first: "$createdAt" },
                     lastMessageStatus: { $first: "$status" },
                     lastMessageSenderModel: { $first: "$senderModel" },
                     unreadCount: {
-                        $sum: {$cond: [
+                        $sum: {
+                            $cond: [
                                 {
                                     $and: [
                                         { $eq: ["$senderModel", "user"] },
@@ -1181,7 +1199,7 @@ app.post('/support/message', auth, async (req, res) => {
         const sender = await User.findById(senderId);
         if (!sender) return res.status(404).json({ error: 'Usuário não encontrado' });
 
-        const isAdmin = sender.studio === true; 
+        const isAdmin = sender.studio === true;
 
         const newMessage = await SupportMessage.create({
             userId: isAdmin ? targetUserId : senderId,
@@ -1223,7 +1241,7 @@ app.post('/support/read', auth, async (req, res) => {
 
         const now = new Date();
         await SupportMessage.updateMany(
-            { userId: chatUserId, senderId: { $ne: req.userId }, status: {$ne: 'read' } },
+            { userId: chatUserId, senderId: { $ne: req.userId }, status: { $ne: 'read' } },
             { $set: { status: 'read', readAt: now } }
         );
 
@@ -1570,6 +1588,250 @@ app.delete('/api/playlists/:id', auth, async (req, res) => {
     } catch (err) {
         console.error('Erro ao deletar playlist:', err);
         return res.status(500).json({ error: 'Erro interno ao deletar playlist' });
+    }
+});
+
+// ================= GERENCIADOR MONGODB COMPLETO (PROTEGIDO: API_KEY + JWT + STUDIO) =================
+
+function parseDocId(rawId) {
+    if (!rawId) return null;
+    if (typeof rawId === 'object' && rawId.$oid) {
+        return mongoose.Types.ObjectId.isValid(rawId.$oid)
+            ? new mongoose.Types.ObjectId(rawId.$oid)
+            : rawId.$oid;
+    }
+    const str = String(rawId).trim();
+    if (!str) return null;
+    return mongoose.Types.ObjectId.isValid(str)
+        ? new mongoose.Types.ObjectId(str)
+        : str;
+}
+
+function isValidCollectionName(name) {
+    return typeof name === 'string' && name.trim().length > 0 && !name.startsWith('system.');
+}
+
+// 1) Listar todas as coleções do banco
+app.get('/api/admin/collections', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const cols = await mongoose.connection.db.listCollections().toArray();
+        const names = cols
+            .map(c => c.name)
+            .filter(isValidCollectionName)
+            .sort((a, b) => a.localeCompare(b));
+        return res.json({ success: true, count: names.length, collections: names });
+    } catch (err) {
+        console.error('[ADMIN COLLECTIONS LIST ERRO]:', err);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// 2) Criar nova coleção
+app.post('/api/admin/collections', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const name = (req.body.name || '').trim();
+        if (!isValidCollectionName(name)) {
+            return res.status(400).json({ error: 'Nome de coleção inválido.' });
+        }
+        const exists = await mongoose.connection.db.listCollections({ name }).toArray();
+        if (exists.length > 0) {
+            return res.status(400).json({ error: 'Essa coleção já existe.' });
+        }
+        await mongoose.connection.db.createCollection(name);
+        return res.status(201).json({ success: true, name });
+    } catch (err) {
+        console.error('[ADMIN COLLECTIONS CREATE ERRO]:', err);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// 3) Excluir coleção inteira
+app.delete('/api/admin/collections/:name', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const name = req.params.name;
+        if (!isValidCollectionName(name)) {
+            return res.status(400).json({ error: 'Nome de coleção inválido.' });
+        }
+        await mongoose.connection.db.dropCollection(name);
+        return res.json({ success: true, message: `Coleção "${name}" excluída com sucesso.` });
+    } catch (err) {
+        console.error('[ADMIN COLLECTIONS DROP ERRO]:', err);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// 4) Exportar coleção inteira como JSON único
+app.get('/api/admin/collections/:name/json', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const name = req.params.name;
+        if (!isValidCollectionName(name)) {
+            return res.status(400).json({ error: 'Nome de coleção inválido.' });
+        }
+        const col = mongoose.connection.db.collection(name);
+        const docs = await col.find({}).toArray();
+        return res.json({ success: true, count: docs.length, documents: docs });
+    } catch (err) {
+        console.error('[ADMIN EXPORT JSON ERRO]:', err);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// 5) Sincronizar coleção inteira a partir do JSON único (insert / update / delete)
+app.put('/api/admin/collections/:name/sync', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const name = req.params.name;
+        if (!isValidCollectionName(name)) {
+            return res.status(400).json({ error: 'Nome de coleção inválido.' });
+        }
+
+        const editedDocs = Array.isArray(req.body) ? req.body : req.body.documents;
+        if (!Array.isArray(editedDocs)) {
+            return res.status(400).json({ error: 'Envie um array JSON válido.' });
+        }
+
+        const col = mongoose.connection.db.collection(name);
+        const existingDocs = await col.find({}).toArray();
+
+        const existingMap = new Map();
+        for (const doc of existingDocs) {
+            existingMap.set(String(doc._id), JSON.stringify(doc));
+        }
+
+        const seenIds = new Set();
+        let inserted = 0;
+        let updated = 0;
+        let deleted = 0;
+
+        for (const item of editedDocs) {
+            if (!item || typeof item !== 'object') continue;
+            const parsedId = parseDocId(item._id);
+            const idKey = parsedId ? String(parsedId) : null;
+
+            if (!idKey || !existingMap.has(idKey)) {
+                const newDoc = { ...item };
+                if (parsedId) newDoc._id = parsedId;
+                else delete newDoc._id;
+                await col.insertOne(newDoc);
+                inserted++;
+            } else {
+                seenIds.add(idKey);
+                const toCompare = { ...item, _id: parsedId };
+                if (JSON.stringify(toCompare) !== existingMap.get(idKey)) {
+                    const replaceDoc = { ...item };
+                    delete replaceDoc._id;
+                    await col.replaceOne({ _id: parsedId }, replaceDoc);
+                    updated++;
+                }
+            }
+        }
+
+        for (const [oldIdStr] of existingMap.entries()) {
+            if (!seenIds.has(oldIdStr)) {
+                const oldParsedId = parseDocId(oldIdStr);
+                await col.deleteOne({ _id: oldParsedId });
+                deleted++;
+            }
+        }
+
+        return res.json({ success: true, inserted, updated, deleted });
+    } catch (err) {
+        console.error('[ADMIN SYNC JSON ERRO]:', err);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// 6) Criar documento único
+app.post('/api/admin/collections/:name/docs', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const name = req.params.name;
+        if (!isValidCollectionName(name)) {
+            return res.status(400).json({ error: 'Nome de coleção inválido.' });
+        }
+        const doc = { ...req.body };
+        if (doc._id) doc._id = parseDocId(doc._id);
+        const result = await mongoose.connection.db.collection(name).insertOne(doc);
+        return res.status(201).json({ success: true, id: result.insertedId });
+    } catch (err) {
+        console.error('[ADMIN DOC CREATE ERRO]:', err);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// 7) Atualizar / substituir documento único
+app.put('/api/admin/collections/:name/docs/:id', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const name = req.params.name;
+        if (!isValidCollectionName(name)) {
+            return res.status(400).json({ error: 'Nome de coleção inválido.' });
+        }
+        const parsedId = parseDocId(req.params.id);
+        const doc = { ...req.body };
+        delete doc._id;
+        await mongoose.connection.db.collection(name).replaceOne({ _id: parsedId }, doc);
+        return res.json({ success: true });
+    } catch (err) {
+        console.error('[ADMIN DOC UPDATE ERRO]:', err);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// 8) Duplicar documento único (gera novo _id)
+app.post('/api/admin/collections/:name/docs/:id/copy', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const name = req.params.name;
+        if (!isValidCollectionName(name)) {
+            return res.status(400).json({ error: 'Nome de coleção inválido.' });
+        }
+        const col = mongoose.connection.db.collection(name);
+        const parsedId = parseDocId(req.params.id);
+        const original = await col.findOne({ _id: parsedId });
+        if (!original) {
+            return res.status(404).json({ error: 'Documento não encontrado.' });
+        }
+        delete original._id;
+        const result = await col.insertOne(original);
+        return res.status(201).json({ success: true, id: result.insertedId });
+    } catch (err) {
+        console.error('[ADMIN DOC COPY ERRO]:', err);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// 9) Deletar documento único
+app.delete('/api/admin/collections/:name/docs/:id', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const name = req.params.name;
+        if (!isValidCollectionName(name)) {
+            return res.status(400).json({ error: 'Nome de coleção inválido.' });
+        }
+        const parsedId = parseDocId(req.params.id);
+        const result = await mongoose.connection.db.collection(name).deleteOne({ _id: parsedId });
+        if (result.deletedCount === 0) {
+            return res.status(404).json({ error: 'Documento não encontrado.' });
+        }
+        return res.json({ success: true });
+    } catch (err) {
+        console.error('[ADMIN DOC DELETE ERRO]:', err);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// 10) Deletar vários documentos em lote
+app.post('/api/admin/collections/:name/bulk-delete', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const name = req.params.name;
+        if (!isValidCollectionName(name)) {
+            return res.status(400).json({ error: 'Nome de coleção inválido.' });
+        }
+        const ids = Array.isArray(req.body.ids) ? req.body.ids.map(parseDocId).filter(Boolean) : [];
+        if (ids.length === 0) {
+            return res.status(400).json({ error: 'Informe uma lista de IDs válida.' });
+        }
+        const result = await mongoose.connection.db.collection(name).deleteMany({ _id: { $in: ids } });
+        return res.json({ success: true, deleted: result.deletedCount });
+    } catch (err) {
+        console.error('[ADMIN BULK DELETE ERRO]:', err);
+        return res.status(500).json({ error: err.message });
     }
 });
 

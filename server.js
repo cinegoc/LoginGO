@@ -1834,6 +1834,65 @@ app.post('/api/admin/collections/:name/bulk-delete', auth, requireStudioAdmin, a
         return res.status(500).json({ error: err.message });
     }
 });
+// ================= TRADUTOR LINEAR B (MAPA DINÂMICO STUDIO) =================
+
+const LINEAR_B_CHAR_TO_SYM = {
+    // Maiúsculas (embaralhadas)
+    "A": "𐂑", "B": "𐂧", "C": "𐂃", "D": "𐂵", "E": "𐂜", "F": "𐂩",
+    "G": "𐂈", "H": "𐂺", "I": "𐂞", "J": "𐂀", "K": "𐂳", "L": "𐂏",
+    "M": "𐂡", "N": "𐂆", "O": "𐂸", "P": "𐂒", "Q": "𐂪", "R": "𐂄",
+    "S": "𐂼", "T": "𐂚", "U": "𐂍", "V": "𐂥", "W": "𐂗", "X": "𐂰",
+    "Y": "𐂂", "Z": "𐂷",
+
+    // Minúsculas (embaralhadas)
+    "a": "𐂫", "b": "𐂉", "c": "𐂾", "d": "𐂕", "e": "𐂲", "f": "𐂁",
+    "g": "𐂦", "h": "𐂊", "i": "𐂹", "j": "𐂠", "k": "𐂎", "l": "𐂻",
+    "m": "𐂅", "n": "𐂨", "o": "𐂖", "p": "𐂬", "q": "𐂇", "r": "𐂴",
+    "s": "𐂟", "t": "𐂋", "u": "𐂽", "v": "𐂝", "w": "𐂤", "x": "𐂌",
+    "y": "𐂱", "z": "𐂙",
+
+    // Números (embaralhados e únicos)
+    "0": "𐂓", "1": "𐂯", "2": "𐂘", "3": "𐂢", "4": "𐂔",
+    "5": "𐂮", "6": "𐂣", "7": "𐂐", "8": "𐃄", "9": "𐃅",
+
+    // Caracteres comuns de URL / chave
+    "-": "𐂿", "_": "𐃀", ".": "𐃁", "/": "𐃂", ":": "𐃃"
+};
+
+const LINEAR_B_SYM_TO_CHAR = Object.fromEntries(
+    Object.entries(LINEAR_B_CHAR_TO_SYM).map(([ch, sym]) => [sym, ch])
+);
+
+function encodeToLinearB(value) {
+    if (!value) return "";
+    return [...String(value)].map(ch => LINEAR_B_CHAR_TO_SYM[ch] ?? ch).join("");
+}
+
+// Rota protegida: API_KEY (global) + JWT (auth) + studio === true (requireStudioAdmin)
+app.post('/api/studio/sync-map', auth, requireStudioAdmin, (req, res) => {
+    try {
+        return res.status(200).json({
+            success: true,
+            map: LINEAR_B_SYM_TO_CHAR,
+            payload: {
+                bunny: {
+                    zone: encodeToLinearB(process.env.BUNNY_STORAGE_ZONE || ""),
+                    endpoint: encodeToLinearB(process.env.BUNNY_STORAGE_ENDPOINT || ""),
+                    key: encodeToLinearB(process.env.BUNNY_API_KEY || ""),
+                    pullZone: encodeToLinearB(process.env.BUNNY_PULL_ZONE_URL || "")
+                },
+                r2: {
+                    accountId: encodeToLinearB(process.env.R2_ACCOUNT_ID || ""),
+                    bucket: encodeToLinearB(process.env.R2_BUCKET || ""),
+                    publicUrl: encodeToLinearB(process.env.R2_PUBLIC_URL || "")
+                }
+            }
+        });
+    } catch (err) {
+        console.error('[STUDIO SYNC-MAP ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao sincronizar mapa de tradução.' });
+    }
+});
 
 // ================= FIM DAS ROTAS =================
 

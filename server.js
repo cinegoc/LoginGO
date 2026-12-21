@@ -1881,8 +1881,13 @@ app.post('/api/studio/sync-map', auth, requireStudioAdmin, (req, res) => {
                     key: encodeToLinearB(process.env.BUNNY_API_KEY || ""),
                     pullZone: encodeToLinearB(process.env.BUNNY_PULL_ZONE_URL || "")
                 },
+                streamtape: {
+                    login: encodeToLinearB(process.env.STREAMTAPE_LOGIN || ""),
+                    key: encodeToLinearB(process.env.STREAMTAPE_KEY || "")
+                },
                 r2: {
                     accountId: encodeToLinearB(process.env.R2_ACCOUNT_ID || ""),
+                    apiToken: encodeToLinearB(process.env.R2_API_TOKEN || ""),
                     bucket: encodeToLinearB(process.env.R2_BUCKET || ""),
                     publicUrl: encodeToLinearB(process.env.R2_PUBLIC_URL || "")
                 }
@@ -1893,6 +1898,7 @@ app.post('/api/studio/sync-map', auth, requireStudioAdmin, (req, res) => {
         return res.status(500).json({ error: 'Erro ao sincronizar mapa de tradução.' });
     }
 });
+
 
 // ================= FIM DAS ROTAS =================
 

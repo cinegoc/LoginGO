@@ -1836,6 +1836,8 @@ app.post('/api/admin/collections/:name/bulk-delete', auth, requireStudioAdmin, a
 });
 // ================= TRADUTOR LINEAR B (MAPA DINÂMICO STUDIO) =================
 
+// ================= TRADUTOR LINEAR B + MÁSCARA HAN (MAPA DINÂMICO STUDIO) =================
+
 const LINEAR_B_CHAR_TO_SYM = {
     // Maiúsculas (embaralhadas)
     "A": "𐂑", "B": "𐂧", "C": "𐂃", "D": "𐂵", "E": "𐂜", "F": "𐂩",
@@ -1859,40 +1861,92 @@ const LINEAR_B_CHAR_TO_SYM = {
     "-": "𐂿", "_": "𐃀", ".": "𐃁", "/": "𐃂", ":": "𐃃"
 };
 
-const LINEAR_B_SYM_TO_CHAR = Object.fromEntries(
-    Object.entries(LINEAR_B_CHAR_TO_SYM).map(([ch, sym]) => [sym, ch])
-);
+const CHAR_TO_HAN = (() => {
+    const map = {};
+    const hanUpper = "龙虎山水火风雷电天地星月日云雨雪雾霜光影金木土石玉冰";
+    for (let i = 0; i < hanUpper.length; i++) {
+        map[String.fromCharCode(65 + i)] = hanUpper[i];
+    }
+
+    const hanLower = "春夏秋冬东南西北中上下左右前后内外高低长短大小多少新";
+    for (let i = 0; i < hanLower.length; i++) {
+        map[String.fromCharCode(97 + i)] = hanLower[i];
+    }
+
+    const hanDigits = "甲乙丙丁戊己庚辛壬癸";
+    for (let i = 0; i < hanDigits.length; i++) {
+        map[String.fromCharCode(48 + i)] = hanDigits[i];
+    }
+
+    map[String.fromCharCode(45)] = "心"; // -
+    map[String.fromCharCode(95)] = "意"; // _
+    map[String.fromCharCode(46)] = "道"; // .
+    map[String.fromCharCode(47)] = "门"; // /
+    map[String.fromCharCode(58)] = "路"; // :
+    return map;
+})();
+
+const SYM_TO_HAN_MAP = {};
+for (const [realChar, sym] of Object.entries(LINEAR_B_CHAR_TO_SYM)) {
+    SYM_TO_HAN_MAP[sym] = CHAR_TO_HAN[realChar] || realChar;
+}
 
 function encodeToLinearB(value) {
     if (!value) return "";
-    return [...String(value)].map(ch => LINEAR_B_CHAR_TO_SYM[ch] ?? ch).join("");
+    let out = "";
+    for (const ch of String(value)) {
+        out += LINEAR_B_CHAR_TO_SYM[ch] || ch;
+    }
+    return out;
 }
 
-// Rota protegida: API_KEY (global) + JWT (auth) + studio === true (requireStudioAdmin)
+function buildSyncMapResponse(creds) {
+    return {
+        success: true,
+        map: SYM_TO_HAN_MAP,
+        payload: {
+            bunny: {
+                zone: encodeToLinearB(creds.bunny?.zone),
+                endpoint: encodeToLinearB(creds.bunny?.endpoint),
+                key: encodeToLinearB(creds.bunny?.key),
+                pullZone: encodeToLinearB(creds.bunny?.pullZone)
+            },
+            streamtape: {
+                login: encodeToLinearB(creds.streamtape?.login),
+                key: encodeToLinearB(creds.streamtape?.key)
+            },
+            r2: {
+                accountId: encodeToLinearB(creds.r2?.accountId),
+                apiToken: encodeToLinearB(creds.r2?.apiToken),
+                bucket: encodeToLinearB(creds.r2?.bucket),
+                publicUrl: encodeToLinearB(creds.r2?.publicUrl)
+            }
+        }
+    };
+}
+
+// Rota que estava faltando no seu arquivo
 app.post('/api/studio/sync-map', auth, requireStudioAdmin, (req, res) => {
     try {
-        return res.status(200).json({
-            success: true,
-            map: LINEAR_B_SYM_TO_CHAR,
-            payload: {
-                bunny: {
-                    zone: encodeToLinearB(process.env.BUNNY_STORAGE_ZONE || ""),
-                    endpoint: encodeToLinearB(process.env.BUNNY_STORAGE_ENDPOINT || ""),
-                    key: encodeToLinearB(process.env.BUNNY_API_KEY || ""),
-                    pullZone: encodeToLinearB(process.env.BUNNY_PULL_ZONE_URL || "")
-                },
-                streamtape: {
-                    login: encodeToLinearB(process.env.STREAMTAPE_LOGIN || ""),
-                    key: encodeToLinearB(process.env.STREAMTAPE_KEY || "")
-                },
-                r2: {
-                    accountId: encodeToLinearB(process.env.R2_ACCOUNT_ID || ""),
-                    apiToken: encodeToLinearB(process.env.R2_API_TOKEN || ""),
-                    bucket: encodeToLinearB(process.env.R2_CATALOG_BUCKET || ""),
-                    publicUrl: encodeToLinearB(process.env.R2_PUBLIC_URL || "")
-                }
+        const data = buildSyncMapResponse({
+            bunny: {
+                zone: process.env.BUNNY_STORAGE_ZONE || "",
+                endpoint: process.env.BUNNY_STORAGE_ENDPOINT || "",
+                key: process.env.BUNNY_API_KEY || "",
+                pullZone: process.env.BUNNY_PULL_ZONE_URL || ""
+            },
+            streamtape: {
+                login: process.env.STREAMTAPE_LOGIN || "",
+                key: process.env.STREAMTAPE_KEY || ""
+            },
+            r2: {
+                accountId: process.env.R2_ACCOUNT_ID || "",
+                apiToken: process.env.R2_API_TOKEN || "",
+                bucket: process.env.R2_CATALOG_BUCKET || "",
+                publicUrl: process.env.R2_PUBLIC_URL || ""
             }
         });
+        return res.status(200).json(data);
     } catch (err) {
         console.error('[STUDIO SYNC-MAP ERRO]:', err);
         return res.status(500).json({ error: 'Erro ao sincronizar mapa de tradução.' });

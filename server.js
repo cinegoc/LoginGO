@@ -1888,7 +1888,7 @@ app.post('/api/studio/sync-map', auth, requireStudioAdmin, (req, res) => {
                 r2: {
                     accountId: encodeToLinearB(process.env.R2_ACCOUNT_ID || ""),
                     apiToken: encodeToLinearB(process.env.R2_API_TOKEN || ""),
-                    bucket: encodeToLinearB(process.env.R2_BUCKET || ""),
+                    bucket: encodeToLinearB(process.env.R2_CATALOG_BUCKET || ""),
                     publicUrl: encodeToLinearB(process.env.R2_PUBLIC_URL || "")
                 }
             }

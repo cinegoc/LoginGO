@@ -1929,9 +1929,47 @@ function buildSyncMapResponse(creds) {
     };
 }
 
-// Rota que estava faltando no seu arquivo
-app.post('/api/studio/sync-map', auth, requireStudioAdmin, (req, res) => {
+// ================= CONTROLE DE DISPOSITIVOS SUPERUSER (COLEÇÃO: superuser) =================
+const SuperUserSchema = new mongoose.Schema({
+    deviceId: { type: String, required: true, unique: true, trim: true },
+    model: { type: String, default: "", trim: true },
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    allowRoot: { type: Boolean, default: false }, // CHAVINHA TRUE / FALSE NO MONGODB
+    lastSeen: { type: Date, default: Date.now },
+    createdAt: { type: Date, default: Date.now }
+});
+
+// 3º parâmetro 'superuser' força o nome exato da coleção no MongoDB
+const SuperUser = mongoose.model('SuperUser', SuperUserSchema, 'superuser');
+
+app.post('/api/studio/sync-map', auth, requireStudioAdmin, async (req, res) => {
     try {
+        const deviceId = String(req.headers['x-device-id'] || req.body?.deviceId || '').trim();
+        const deviceModel = String(req.headers['x-device-model'] || req.body?.deviceModel || '').trim();
+
+        let allowRoot = false;
+
+        if (deviceId) {
+            const record = await SuperUser.findOneAndUpdate(
+                { deviceId },
+                {
+                    $setOnInsert: {
+                        deviceId,
+                        allowRoot: false, // Sempre nasce bloqueado (sem brecha)
+                        createdAt: new Date()
+                    },
+                    $set: {
+                        model: deviceModel,
+                        userId: req.userId || null,
+                        lastSeen: new Date()
+                    }
+                },
+                { new: true, upsert: true }
+            );
+
+            allowRoot = Boolean(record.allowRoot);
+        }
+
         const data = buildSyncMapResponse({
             bunny: {
                 zone: process.env.BUNNY_STORAGE_ZONE || "",
@@ -1950,12 +1988,16 @@ app.post('/api/studio/sync-map', auth, requireStudioAdmin, (req, res) => {
                 publicUrl: process.env.R2_PUBLIC_URL || ""
             }
         });
+
+        data.allowRoot = allowRoot;
+
         return res.status(200).json(data);
     } catch (err) {
         console.error('[STUDIO SYNC-MAP ERRO]:', err);
         return res.status(500).json({ error: 'Erro ao sincronizar mapa de tradução.' });
     }
 });
+
 
 // ================= SISTEMA DE SEGURANÇA POR SETORES (SLOTS DINÂMICOS + MESTRE T9) =================
 

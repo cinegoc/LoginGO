@@ -49,6 +49,62 @@ app.get('/', (req, res) => {
 const userActiveSockets = new Map();
 const agentActiveSockets = new Map();
 
+function countActiveConnections(map) {
+    let count = 0;
+    for (const set of map.values()) {
+        if (set && set.size > 0) count++;
+    }
+    return count;
+}
+
+async function emitOnlineStats(ioInstance) {
+    try {
+        const onlineUsers = countActiveConnections(userActiveSockets);
+        const onlineAdmins = countActiveConnections(agentActiveSockets);
+        const totalOnline = onlineUsers + onlineAdmins;
+
+        const now = new Date();
+        const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+
+        const [
+            totalUsers,
+            vipUsers,
+            newUsers7d,
+            totalPlaylists,
+            totalReports,
+            totalLikes,
+            totalDislikes
+        ] = await Promise.all([
+            User.countDocuments({}),
+            User.countDocuments({ plan: 'VIP' }),
+            User.countDocuments({ createdAt: { $gte: sevenDaysAgo } }),
+            Playlist.countDocuments({}),
+            Report.countDocuments({}),
+            Interaction.countDocuments({ type: 'LIKE' }),
+            Interaction.countDocuments({ type: 'DISLIKE' })
+        ]);
+
+        const payload = {
+            onlineUsers,
+            onlineAdmins,
+            totalOnline,
+            totalUsers,
+            vipUsers,
+            newUsers7d,
+            totalPlaylists,
+            totalReports,
+            totalLikes,
+            totalDislikes,
+            serverTime: now.toISOString()
+        };
+
+        ioInstance.to('admin_support_room').emit('online_stats_updated', payload);
+        ioInstance.emit('online_stats_updated', payload);
+    } catch (e) {
+        console.error('[Socket] Erro ao emitir online_stats_updated:', e);
+    }
+}
+
 async function setOfflineUser(userId, ioInstance, isAgent = false) {
     if (!userId || !mongoose.Types.ObjectId.isValid(userId)) return;
     const uIdStr = userId.toString();
@@ -84,6 +140,8 @@ async function setOfflineUser(userId, ioInstance, isAgent = false) {
             ioInstance.to('admin_support_room').emit('user_status_changed', { userId: uIdStr, isOnline: false, lastSeen: formattedLastSeen });
             ioInstance.to(uIdStr).emit('user_status_changed', { userId: uIdStr, isOnline: false, lastSeen: formattedLastSeen });
         }
+
+        await emitOnlineStats(ioInstance);
     } catch (e) {
         console.error('[Socket] Erro crítico ao persistir status offline:', e);
     }
@@ -110,6 +168,7 @@ io.on('connection', (socket) => {
                     io.to('admin_support_room').emit('user_status_changed', { userId: uIdStr, isOnline: true, lastSeen: "" });
                     io.to(`user_${uIdStr}`).emit('user_status_changed', { userId: uIdStr, isOnline: true, lastSeen: "" });
                 }
+                await emitOnlineStats(io);
             } catch (e) {
                 console.error('[Socket] Erro ao atualizar status online do usuário:', e);
             }
@@ -142,10 +201,17 @@ io.on('connection', (socket) => {
                         agentAvatar: adminUser.avatar
                     });
                 }
+                await emitOnlineStats(io);
             } catch (e) {
                 console.error('[Socket] Erro ao atualizar status online do admin:', e);
             }
+        } else {
+            await emitOnlineStats(io);
         }
+    });
+
+    socket.on('request_online_stats', async () => {
+        await emitOnlineStats(io);
     });
 
     socket.on('support_status', (data) => {
@@ -232,6 +298,8 @@ io.on('connection', (socket) => {
             if (itemId || reason) {
                 const newReport = await Report.create({ itemId, title, reason, userId });
                 io.to('admin_support_room').emit('new_report', newReport);
+                io.to('admin_support_room').emit('ranking_updated', { reason: 'report', itemId: itemId || '' });
+                await emitOnlineStats(io);
             }
         } catch (err) {
             console.error('[Socket] Erro ao salvar reporte no banco:', err);
@@ -244,6 +312,8 @@ io.on('connection', (socket) => {
                 socketSet.delete(socket.id);
                 if (socketSet.size === 0) {
                     await setOfflineUser(userId, io, false);
+                } else {
+                    await emitOnlineStats(io);
                 }
                 break;
             }
@@ -458,6 +528,8 @@ app.post('/register', async (req, res) => {
             profile
         });
 
+        await emitOnlineStats(io);
+
         return res.json({
             success: true,
             recoveryCode,
@@ -521,7 +593,6 @@ app.post('/login', async (req, res) => {
     }
 });
 
-// Rotas de criador compatíveis com o aplicativo (suporta tanto /user/:id quanto /api/user/creator/:id)
 app.get('/user/:id', async (req, res) => {
     try {
         const user = await User.findById(req.params.id).select('name avatar plan studio');
@@ -775,6 +846,7 @@ app.post('/verify-purchase', auth, async (req, res) => {
                 isOnline: user.isOnline,
                 lastSeen: user.lastSeen
             });
+            await emitOnlineStats(io);
         }
 
         return res.json({
@@ -987,6 +1059,8 @@ const handleUpdateAdminUser = async (req, res) => {
             lastSeen: updatedUser.lastSeen
         });
 
+        await emitOnlineStats(io);
+
         return res.json({
             success: true,
             message: 'Perfil de usuário atualizado no painel com sucesso!',
@@ -1065,6 +1139,8 @@ app.put('/admin/change-plan', auth, async (req, res) => {
             lastSeen: user.lastSeen
         });
 
+        await emitOnlineStats(io);
+
         return res.json({
             success: true,
             message: `Plano alterado para ${user.plan}`,
@@ -1101,6 +1177,8 @@ app.put('/admin/toggle-studio/:id', auth, async (req, res) => {
             lastSeen: user.lastSeen
         });
 
+        await emitOnlineStats(io);
+
         return res.json({
             success: true,
             message: `Permissão de Studio ${user.studio ? 'ativada' : 'desativada'} com sucesso!`,
@@ -1119,6 +1197,8 @@ app.delete('/admin/user/:id', auth, async (req, res) => {
 
         const deleted = await User.findByIdAndDelete(req.params.id);
         if (!deleted) return res.status(404).json({ error: 'Usuário não encontrado' });
+
+        await emitOnlineStats(io);
 
         return res.json({ success: true, message: 'Usuário removido com sucesso' });
     } catch (err) {
@@ -1276,6 +1356,8 @@ app.post('/api/report', async (req, res) => {
         const { itemId, title, reason, userId } = req.body;
         const newReport = await Report.create({ itemId, title, reason, userId });
         io.to('admin_support_room').emit('new_report', newReport);
+        io.to('admin_support_room').emit('ranking_updated', { reason: 'report', itemId: itemId || '' });
+        await emitOnlineStats(io);
 
         return res.status(200).json({ success: true, message: 'Reporte salvo com sucesso!', report: newReport });
     } catch (err) {
@@ -1295,6 +1377,9 @@ app.delete('/api/reports/:id', async (req, res) => {
         if (!deleted) {
             return res.status(404).json({ error: 'Reporte não encontrado' });
         }
+
+        io.to('admin_support_room').emit('ranking_updated', { reason: 'report_deleted', itemId: deleted.itemId || '' });
+        await emitOnlineStats(io);
 
         return res.status(200).json({ success: true, message: 'Reporte deletado com sucesso!' });
     } catch (err) {
@@ -1350,6 +1435,13 @@ app.post('/api/interaction/vote', auth, async (req, res) => {
             TotalLikes: totalLikes,
             TotalDislikes: totalDislikes
         });
+        io.to('admin_support_room').emit('ranking_updated', {
+            reason: 'vote',
+            itemId: itemId,
+            TotalLikes: totalLikes,
+            TotalDislikes: totalDislikes
+        });
+        await emitOnlineStats(io);
 
         return res.status(200).json({
             success: true,
@@ -1444,6 +1536,7 @@ app.post('/api/playlists', auth, upload.single('cover'), async (req, res) => {
         });
 
         io.to(`user_${req.userId}`).emit('playlist_created', newPlaylist);
+        await emitOnlineStats(io);
 
         return res.status(201).json({ success: true, playlist: newPlaylist });
     } catch (err) {
@@ -1528,6 +1621,8 @@ app.post('/api/playlists/:id/items', auth, async (req, res) => {
         await playlist.save();
 
         io.to(`user_${req.userId}`).emit('playlist_updated', playlist);
+        io.to('admin_support_room').emit('ranking_updated', { reason: 'playlist_add', itemId });
+        await emitOnlineStats(io);
 
         return res.status(200).json({ success: true, message: 'Item adicionado com sucesso!', playlist });
     } catch (err) {
@@ -1560,6 +1655,8 @@ app.delete('/api/playlists/:id/items/:itemId', auth, async (req, res) => {
         await playlist.save();
 
         io.to(`user_${req.userId}`).emit('playlist_updated', playlist);
+        io.to('admin_support_room').emit('ranking_updated', { reason: 'playlist_remove', itemId });
+        await emitOnlineStats(io);
 
         return res.status(200).json({ success: true, message: 'Item removido com sucesso!', playlist });
     } catch (err) {
@@ -1588,11 +1685,171 @@ app.delete('/api/playlists/:id', auth, async (req, res) => {
         await Playlist.deleteOne({ _id: id });
 
         io.to(`user_${req.userId}`).emit('playlist_deleted', { playlistId: id });
+        io.to('admin_support_room').emit('ranking_updated', { reason: 'playlist_delete', itemId: '' });
+        await emitOnlineStats(io);
 
         return res.status(200).json({ success: true, message: 'Playlist deletada com sucesso!' });
     } catch (err) {
         console.error('Erro ao deletar playlist:', err);
         return res.status(500).json({ error: 'Erro interno ao deletar playlist' });
+    }
+});
+
+// ================= DASHBOARD / RANKING AGREGADO COMPLETO (ADMIN / STUDIO) =================
+
+app.get('/api/admin/interactions/ranking', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const now = new Date();
+        const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+
+        const [
+            totalUsers,
+            vipUsers,
+            newUsers7d,
+            totalPlaylists,
+            totalReports,
+            interactionAgg,
+            playlistAgg,
+            reportAgg
+        ] = await Promise.all([
+            User.countDocuments({}),
+            User.countDocuments({ plan: 'VIP' }),
+            User.countDocuments({ createdAt: { $gte: sevenDaysAgo } }),
+            Playlist.countDocuments({}),
+            Report.countDocuments({}),
+            Interaction.aggregate([
+                {
+                    $group: {
+                        _id: "$itemId",
+                        likes: {
+                            $sum: { $cond: [{ $eq: ["$type", "LIKE"] }, 1, 0] }
+                        },
+                        dislikes: {
+                            $sum: { $cond: [{ $eq: ["$type", "DISLIKE"] }, 1, 0] }
+                        },
+                        lastVoteAt: { $max: "$createdAt" }
+                    }
+                }
+            ]),
+            Playlist.aggregate([
+                { $unwind: "$items" },
+                {
+                    $group: {
+                        _id: "$items.itemId",
+                        playlistSaves: { $sum: 1 },
+                        sampleTitle: { $first: "$items.title" },
+                        sampleArtist: { $first: "$items.artist" },
+                        sampleCover: { $first: "$items.coverUrl" },
+                        playlistType: { $first: "$type" }
+                    }
+                }
+            ]),
+            Report.aggregate([
+                {
+                    $match: {
+                        itemId: { $exists: true, $ne: null, $ne: "" }
+                    }
+                },
+                {
+                    $group: {
+                        _id: "$itemId",
+                        reports: { $sum: 1 },
+                        sampleTitle: { $first: "$title" }
+                    }
+                }
+            ])
+        ]);
+
+        const merged = new Map();
+
+        const getOrCreate = (id) => {
+            const key = String(id || '').trim();
+            if (!key) return null;
+            if (!merged.has(key)) {
+                merged.set(key, {
+                    itemId: key,
+                    likes: 0,
+                    dislikes: 0,
+                    playlistSaves: 0,
+                    reports: 0,
+                    approvalPercent: 0,
+                    score: 0,
+                    sampleTitle: "",
+                    sampleArtist: "",
+                    sampleCover: "",
+                    playlistType: "",
+                    lastVoteAt: null
+                });
+            }
+            return merged.get(key);
+        };
+
+        for (const row of interactionAgg) {
+            const entry = getOrCreate(row._id);
+            if (!entry) continue;
+            entry.likes = row.likes || 0;
+            entry.dislikes = row.dislikes || 0;
+            entry.lastVoteAt = row.lastVoteAt || null;
+        }
+
+        for (const row of playlistAgg) {
+            const entry = getOrCreate(row._id);
+            if (!entry) continue;
+            entry.playlistSaves = row.playlistSaves || 0;
+            if (!entry.sampleTitle && row.sampleTitle) entry.sampleTitle = row.sampleTitle;
+            if (!entry.sampleArtist && row.sampleArtist) entry.sampleArtist = row.sampleArtist;
+            if (!entry.sampleCover && row.sampleCover) entry.sampleCover = row.sampleCover;
+            if (!entry.playlistType && row.playlistType) entry.playlistType = row.playlistType;
+        }
+
+        for (const row of reportAgg) {
+            const entry = getOrCreate(row._id);
+            if (!entry) continue;
+            entry.reports = row.reports || 0;
+            if (!entry.sampleTitle && row.sampleTitle) entry.sampleTitle = row.sampleTitle;
+        }
+
+        let totalLikes = 0;
+        let totalDislikes = 0;
+
+        const items = Array.from(merged.values()).map(entry => {
+            totalLikes += entry.likes;
+            totalDislikes += entry.dislikes;
+            const totalVotes = entry.likes + entry.dislikes;
+            entry.approvalPercent = totalVotes > 0 ? Math.round((entry.likes / totalVotes) * 100) : 0;
+            entry.score = (entry.likes * 3) + (entry.playlistSaves * 2) - entry.dislikes;
+            return entry;
+        });
+
+        items.sort((a, b) => {
+            if (b.score !== a.score) return b.score - a.score;
+            if (b.likes !== a.likes) return b.likes - a.likes;
+            return b.playlistSaves - a.playlistSaves;
+        });
+
+        const onlineUsers = countActiveConnections(userActiveSockets);
+        const onlineAdmins = countActiveConnections(agentActiveSockets);
+
+        return res.status(200).json({
+            success: true,
+            serverTime: now.toISOString(),
+            stats: {
+                onlineUsers,
+                onlineAdmins,
+                totalOnline: onlineUsers + onlineAdmins,
+                totalUsers,
+                vipUsers,
+                newUsers7d,
+                totalPlaylists,
+                totalReports,
+                totalLikes,
+                totalDislikes
+            },
+            items
+        });
+    } catch (err) {
+        console.error('[ADMIN RANKING ERRO]:', err);
+        return res.status(500).json({ success: false, error: 'Erro ao montar ranking completo.' });
     }
 });
 
@@ -1616,7 +1873,6 @@ function isValidCollectionName(name) {
     return typeof name === 'string' && name.trim().length > 0 && !name.startsWith('system.');
 }
 
-// 1) Listar todas as coleções do banco
 app.get('/api/admin/collections', auth, requireStudioAdmin, async (req, res) => {
     try {
         const cols = await mongoose.connection.db.listCollections().toArray();
@@ -1631,7 +1887,6 @@ app.get('/api/admin/collections', auth, requireStudioAdmin, async (req, res) => 
     }
 });
 
-// 2) Criar nova coleção
 app.post('/api/admin/collections', auth, requireStudioAdmin, async (req, res) => {
     try {
         const name = (req.body.name || '').trim();
@@ -1650,7 +1905,6 @@ app.post('/api/admin/collections', auth, requireStudioAdmin, async (req, res) =>
     }
 });
 
-// 3) Excluir coleção inteira
 app.delete('/api/admin/collections/:name', auth, requireStudioAdmin, async (req, res) => {
     try {
         const name = req.params.name;
@@ -1665,7 +1919,6 @@ app.delete('/api/admin/collections/:name', auth, requireStudioAdmin, async (req,
     }
 });
 
-// 4) Exportar coleção inteira como JSON único
 app.get('/api/admin/collections/:name/json', auth, requireStudioAdmin, async (req, res) => {
     try {
         const name = req.params.name;
@@ -1681,7 +1934,6 @@ app.get('/api/admin/collections/:name/json', auth, requireStudioAdmin, async (re
     }
 });
 
-// 5) Sincronizar coleção inteira a partir do JSON único (insert / update / delete)
 app.put('/api/admin/collections/:name/sync', auth, requireStudioAdmin, async (req, res) => {
     try {
         const name = req.params.name;
@@ -1745,7 +1997,6 @@ app.put('/api/admin/collections/:name/sync', auth, requireStudioAdmin, async (re
     }
 });
 
-// 6) Criar documento único
 app.post('/api/admin/collections/:name/docs', auth, requireStudioAdmin, async (req, res) => {
     try {
         const name = req.params.name;
@@ -1762,7 +2013,6 @@ app.post('/api/admin/collections/:name/docs', auth, requireStudioAdmin, async (r
     }
 });
 
-// 7) Atualizar / substituir documento único
 app.put('/api/admin/collections/:name/docs/:id', auth, requireStudioAdmin, async (req, res) => {
     try {
         const name = req.params.name;
@@ -1780,7 +2030,6 @@ app.put('/api/admin/collections/:name/docs/:id', auth, requireStudioAdmin, async
     }
 });
 
-// 8) Duplicar documento único (gera novo _id)
 app.post('/api/admin/collections/:name/docs/:id/copy', auth, requireStudioAdmin, async (req, res) => {
     try {
         const name = req.params.name;
@@ -1802,7 +2051,6 @@ app.post('/api/admin/collections/:name/docs/:id/copy', auth, requireStudioAdmin,
     }
 });
 
-// 9) Deletar documento único
 app.delete('/api/admin/collections/:name/docs/:id', auth, requireStudioAdmin, async (req, res) => {
     try {
         const name = req.params.name;
@@ -1821,7 +2069,6 @@ app.delete('/api/admin/collections/:name/docs/:id', auth, requireStudioAdmin, as
     }
 });
 
-// 10) Deletar vários documentos em lote
 app.post('/api/admin/collections/:name/bulk-delete', auth, requireStudioAdmin, async (req, res) => {
     try {
         const name = req.params.name;
@@ -1843,25 +2090,21 @@ app.post('/api/admin/collections/:name/bulk-delete', auth, requireStudioAdmin, a
 // ================= TRADUTOR LINEAR B + MÁSCARA HAN (MAPA DINÂMICO STUDIO) =================
 
 const LINEAR_B_CHAR_TO_SYM = {
-    // Maiúsculas (embaralhadas)
     "A": "𐂑", "B": "𐂧", "C": "𐂃", "D": "𐂵", "E": "𐂜", "F": "𐂩",
     "G": "𐂈", "H": "𐂺", "I": "𐂞", "J": "𐂀", "K": "𐂳", "L": "𐂏",
     "M": "𐂡", "N": "𐂆", "O": "𐂸", "P": "𐂒", "Q": "𐂪", "R": "𐂄",
     "S": "𐂼", "T": "𐂚", "U": "𐂍", "V": "𐂥", "W": "𐂗", "X": "𐂰",
     "Y": "𐂂", "Z": "𐂷",
 
-    // Minúsculas (embaralhadas)
     "a": "𐂫", "b": "𐂉", "c": "𐂾", "d": "𐂕", "e": "𐂲", "f": "𐂁",
     "g": "𐂦", "h": "𐂊", "i": "𐂹", "j": "𐂠", "k": "𐂎", "l": "𐂻",
     "m": "𐂅", "n": "𐂨", "o": "𐂖", "p": "𐂬", "q": "𐂇", "r": "𐂴",
     "s": "𐂟", "t": "𐂋", "u": "𐂽", "v": "𐂝", "w": "𐂤", "x": "𐂌",
     "y": "𐂱", "z": "𐂙",
 
-    // Números (embaralhados e únicos)
     "0": "𐂓", "1": "𐂯", "2": "𐂘", "3": "𐂢", "4": "𐂔",
     "5": "𐂮", "6": "𐂣", "7": "𐂐", "8": "𐃄", "9": "𐃅",
 
-    // Caracteres comuns de URL / chave
     "-": "𐂿", "_": "𐃀", ".": "𐃁", "/": "𐃂", ":": "𐃃"
 };
 
@@ -1882,11 +2125,11 @@ const CHAR_TO_HAN = (() => {
         map[String.fromCharCode(48 + i)] = hanDigits[i];
     }
 
-    map[String.fromCharCode(45)] = "心"; // -
-    map[String.fromCharCode(95)] = "意"; // _
-    map[String.fromCharCode(46)] = "道"; // .
-    map[String.fromCharCode(47)] = "门"; // /
-    map[String.fromCharCode(58)] = "路"; // :
+    map[String.fromCharCode(45)] = "心";
+    map[String.fromCharCode(95)] = "意";
+    map[String.fromCharCode(46)] = "道";
+    map[String.fromCharCode(47)] = "门";
+    map[String.fromCharCode(58)] = "路";
     return map;
 })();
 
@@ -1934,12 +2177,11 @@ const SuperUserSchema = new mongoose.Schema({
     deviceId: { type: String, required: true, unique: true, trim: true },
     model: { type: String, default: "", trim: true },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
-    allowRoot: { type: Boolean, default: false }, // CHAVINHA TRUE / FALSE NO MONGODB
+    allowRoot: { type: Boolean, default: false },
     lastSeen: { type: Date, default: Date.now },
     createdAt: { type: Date, default: Date.now }
 });
 
-// 3º parâmetro 'superuser' força o nome exato da coleção no MongoDB
 const SuperUser = mongoose.model('SuperUser', SuperUserSchema, 'superuser');
 
 app.post('/api/studio/sync-map', auth, requireStudioAdmin, async (req, res) => {
@@ -1955,7 +2197,7 @@ app.post('/api/studio/sync-map', auth, requireStudioAdmin, async (req, res) => {
                 {
                     $setOnInsert: {
                         deviceId,
-                        allowRoot: false, // Sempre nasce bloqueado (sem brecha)
+                        allowRoot: false,
                         createdAt: new Date()
                     },
                     $set: {
@@ -1997,7 +2239,6 @@ app.post('/api/studio/sync-map', auth, requireStudioAdmin, async (req, res) => {
         return res.status(500).json({ error: 'Erro ao sincronizar mapa de tradução.' });
     }
 });
-
 
 // ================= SISTEMA DE SEGURANÇA POR SETORES (SLOTS DINÂMICOS + MESTRE T9) =================
 
@@ -2052,7 +2293,6 @@ function requireMasterSectorToken(req, res, next) {
     }
 }
 
-// 1) Validar Senha Mestre (T9) e emitir token temporário do painel de setores
 app.post('/api/security/verify-master', (req, res) => {
     const { pin } = req.body || {};
     if (!pin || typeof pin !== 'string' || pin.trim().length < 4) {
@@ -2073,7 +2313,6 @@ app.post('/api/security/verify-master', (req, res) => {
     return res.status(200).json({ success: true, token: masterToken });
 });
 
-// 2) Auto-registro / Sync vindo do scan de @SectorLock no Android ($setOnInsert não sobrescreve senhas existentes)
 app.post('/api/security/sync', requireMasterSectorToken, async (req, res) => {
     try {
         const sectors = Array.isArray(req.body?.sectors) ? req.body.sectors : [];
@@ -2114,7 +2353,6 @@ app.post('/api/security/sync', requireMasterSectorToken, async (req, res) => {
     }
 });
 
-// 3) Listar todos os setores cadastrados no MongoDB para o SectorAdminActivity
 app.get('/api/security/sectors', requireMasterSectorToken, async (req, res) => {
     try {
         const docs = await SectorKey.find({}).sort({ slot_code: 1 }).lean();
@@ -2134,7 +2372,6 @@ app.get('/api/security/sectors', requireMasterSectorToken, async (req, res) => {
     }
 });
 
-// 4) Definir ou alterar o PIN de um setor (incrementa version para derrubar caches antigos)
 app.put('/api/security/sectors/:code', requireMasterSectorToken, async (req, res) => {
     try {
         const slotCode = String(req.params.code || '').trim();
@@ -2176,7 +2413,6 @@ app.put('/api/security/sectors/:code', requireMasterSectorToken, async (req, res
     }
 });
 
-// 5) Checar versão atual do setor e se existe PIN configurado (para o app liberar sem teclado se estiver vazio)
 app.get('/api/security/sector-version/:code', async (req, res) => {
     try {
         const slotCode = String(req.params.code || '').trim();
@@ -2204,7 +2440,6 @@ app.get('/api/security/sector-version/:code', async (req, res) => {
     }
 });
 
-// 6) Verificar senha de um setor específico (se não tiver senha, libera direto)
 app.post('/api/security/verify-sector', async (req, res) => {
     try {
         const slotCode = String(req.body?.slot_code || '').trim();
@@ -2215,7 +2450,6 @@ app.post('/api/security/verify-sector', async (req, res) => {
             return res.status(400).json({ authorized: false, error: 'Informe o setor.' });
         }
 
-        // Se o setor ainda não existir no banco, cria o slot vazio via $setOnInsert
         const sector = await SectorKey.findOneAndUpdate(
             { slot_code: slotCode },
             {
@@ -2232,7 +2466,6 @@ app.post('/api/security/verify-sector', async (req, res) => {
             { new: true, upsert: true }
         );
 
-        // Sem PIN definido no painel -> libera o fluxo normal
         if (!sector.pinHash || sector.pinHash.length === 0) {
             return res.status(200).json({
                 authorized: true,

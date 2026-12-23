@@ -1962,6 +1962,7 @@ app.post('/api/studio/sync-map', auth, requireStudioAdmin, (req, res) => {
 const SectorKeySchema = new mongoose.Schema({
     slot_code: { type: String, required: true, unique: true, trim: true },
     label: { type: String, default: "", trim: true },
+    icon: { type: String, default: "", trim: true },
     pinHash: { type: String, default: "" },
     remember: { type: Boolean, default: false },
     version: { type: Number, default: 1 },
@@ -2041,6 +2042,7 @@ app.post('/api/security/sync', requireMasterSectorToken, async (req, res) => {
             if (!slotCode) continue;
 
             const label = String(item?.label || slotCode).trim();
+            const icon = String(item?.icon || '').trim();
             const remember = Boolean(item?.remember);
 
             await SectorKey.updateOne(
@@ -2048,11 +2050,14 @@ app.post('/api/security/sync', requireMasterSectorToken, async (req, res) => {
                 {
                     $setOnInsert: {
                         slot_code: slotCode,
-                        label,
                         pinHash: "",
-                        remember,
                         version: 1,
                         updatedAt: new Date()
+                    },
+                    $set: {
+                        label,
+                        icon,
+                        remember
                     }
                 },
                 { upsert: true }
@@ -2074,6 +2079,7 @@ app.get('/api/security/sectors', requireMasterSectorToken, async (req, res) => {
         const sectors = docs.map(doc => ({
             slot_code: doc.slot_code,
             label: doc.label || doc.slot_code,
+            icon: doc.icon || "",
             remember: Boolean(doc.remember),
             has_pin: Boolean(doc.pinHash && doc.pinHash.length > 0),
             version: doc.version || 1,
@@ -2161,6 +2167,7 @@ app.post('/api/security/verify-sector', async (req, res) => {
                 $setOnInsert: {
                     slot_code: slotCode,
                     label,
+                    icon: "",
                     pinHash: "",
                     remember: false,
                     version: 1,

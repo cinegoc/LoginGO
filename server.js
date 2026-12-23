@@ -25,6 +25,11 @@ const JWT_SECRET = process.env.JWT_SECRET || "CHAVE_SECRETA_CINEGO_2026";
 const API_KEY_SECRET = process.env.APP_API_KEY || "SUA_CHAVE_MESTRA_STREAMING_2026";
 const STORAGE = process.env.STORAGE || "r2";
 
+// Senha Mestre (T9 em letras) — configure MASTER_PIN_T9 no Render
+// Mapa: 0=X, 1=Q, 2=A, 3=D, 4=G, 5=J, 6=M, 7=P, 8=T, 9=W
+// Ex: "XQQX" corresponde ao PIN numérico "0110" | "AJTX" corresponde a "2580"
+const MASTER_PIN_T9 = (process.env.MASTER_PIN_T9 || "XQQX").trim().toUpperCase();
+
 const app = express();
 const server = http.createServer(app);
 
@@ -1834,7 +1839,6 @@ app.post('/api/admin/collections/:name/bulk-delete', auth, requireStudioAdmin, a
         return res.status(500).json({ error: err.message });
     }
 });
-// ================= TRADUTOR LINEAR B (MAPA DINÂMICO STUDIO) =================
 
 // ================= TRADUTOR LINEAR B + MÁSCARA HAN (MAPA DINÂMICO STUDIO) =================
 
@@ -1953,6 +1957,247 @@ app.post('/api/studio/sync-map', auth, requireStudioAdmin, (req, res) => {
     }
 });
 
+// ================= SISTEMA DE SEGURANÇA POR SETORES (SLOTS DINÂMICOS + MESTRE T9) =================
+
+const SectorKeySchema = new mongoose.Schema({
+    slot_code: { type: String, required: true, unique: true, trim: true },
+    label: { type: String, default: "", trim: true },
+    pinHash: { type: String, default: "" },
+    remember: { type: Boolean, default: false },
+    version: { type: Number, default: 1 },
+    updatedAt: { type: Date, default: Date.now }
+});
+
+const SectorKey = mongoose.model('SectorKey', SectorKeySchema);
+
+const T9_DIGIT_TO_LETTER = {
+    '0': 'X',
+    '1': 'Q',
+    '2': 'A',
+    '3': 'D',
+    '4': 'G',
+    '5': 'J',
+    '6': 'M',
+    '7': 'P',
+    '8': 'T',
+    '9': 'W'
+};
+
+function convertPinToT9(pin) {
+    return String(pin || '')
+        .trim()
+        .split('')
+        .map(ch => T9_DIGIT_TO_LETTER[ch] || '')
+        .join('')
+        .toUpperCase();
+}
+
+function requireMasterSectorToken(req, res, next) {
+    const token = req.headers.authorization?.replace('Bearer ', '');
+    if (!token) {
+        return res.status(401).json({ error: 'Token mestre ausente.' });
+    }
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        if (decoded.role !== 'sector_master') {
+            return res.status(403).json({ error: 'Acesso negado: requer sessão mestre de segurança.' });
+        }
+        req.masterSession = decoded;
+        next();
+    } catch (err) {
+        return res.status(401).json({ error: 'Sessão mestre expirada ou inválida.' });
+    }
+}
+
+// 1) Validar Senha Mestre (T9) e emitir token temporário do painel de setores
+app.post('/api/security/verify-master', (req, res) => {
+    const { pin } = req.body || {};
+    if (!pin || typeof pin !== 'string' || pin.trim().length < 4) {
+        return res.status(400).json({ success: false, error: 'PIN inválido.' });
+    }
+
+    const t9Attempt = convertPinToT9(pin);
+    if (t9Attempt !== MASTER_PIN_T9) {
+        return res.status(403).json({ success: false, error: 'Senha mestre incorreta.' });
+    }
+
+    const masterToken = jwt.sign(
+        { role: 'sector_master', iat: Math.floor(Date.now() / 1000) },
+        JWT_SECRET,
+        { expiresIn: '2h' }
+    );
+
+    return res.status(200).json({ success: true, token: masterToken });
+});
+
+// 2) Auto-registro / Sync vindo do scan de @SectorLock no Android ($setOnInsert não sobrescreve senhas existentes)
+app.post('/api/security/sync', requireMasterSectorToken, async (req, res) => {
+    try {
+        const sectors = Array.isArray(req.body?.sectors) ? req.body.sectors : [];
+        let createdOrChecked = 0;
+
+        for (const item of sectors) {
+            const slotCode = String(item?.slot_code || '').trim();
+            if (!slotCode) continue;
+
+            const label = String(item?.label || slotCode).trim();
+            const remember = Boolean(item?.remember);
+
+            await SectorKey.updateOne(
+                { slot_code: slotCode },
+                {
+                    $setOnInsert: {
+                        slot_code: slotCode,
+                        label,
+                        pinHash: "",
+                        remember,
+                        version: 1,
+                        updatedAt: new Date()
+                    }
+                },
+                { upsert: true }
+            );
+            createdOrChecked++;
+        }
+
+        return res.status(200).json({ success: true, synced: createdOrChecked });
+    } catch (err) {
+        console.error('[SECURITY SYNC ERRO]:', err);
+        return res.status(500).json({ success: false, error: 'Erro ao sincronizar setores.' });
+    }
+});
+
+// 3) Listar todos os setores cadastrados no MongoDB para o SectorAdminActivity
+app.get('/api/security/sectors', requireMasterSectorToken, async (req, res) => {
+    try {
+        const docs = await SectorKey.find({}).sort({ slot_code: 1 }).lean();
+        const sectors = docs.map(doc => ({
+            slot_code: doc.slot_code,
+            label: doc.label || doc.slot_code,
+            remember: Boolean(doc.remember),
+            has_pin: Boolean(doc.pinHash && doc.pinHash.length > 0),
+            version: doc.version || 1,
+            updatedAt: doc.updatedAt
+        }));
+        return res.status(200).json({ success: true, sectors });
+    } catch (err) {
+        console.error('[SECURITY LIST ERRO]:', err);
+        return res.status(500).json({ success: false, error: 'Erro ao listar setores.' });
+    }
+});
+
+// 4) Definir ou alterar o PIN de um setor (incrementa version para derrubar caches antigos)
+app.put('/api/security/sectors/:code', requireMasterSectorToken, async (req, res) => {
+    try {
+        const slotCode = String(req.params.code || '').trim();
+        const { pin, label } = req.body || {};
+
+        if (!slotCode) {
+            return res.status(400).json({ success: false, error: 'Código do setor inválido.' });
+        }
+        if (!pin || String(pin).trim().length !== 4) {
+            return res.status(400).json({ success: false, error: 'O PIN deve conter 4 dígitos.' });
+        }
+
+        const pinHash = await bcrypt.hash(String(pin).trim(), 10);
+        const setFields = {
+            pinHash,
+            updatedAt: new Date()
+        };
+        if (typeof label === 'string' && label.trim().length > 0) {
+            setFields.label = label.trim();
+        }
+
+        const updated = await SectorKey.findOneAndUpdate(
+            { slot_code: slotCode },
+            {
+                $set: setFields,
+                $inc: { version: 1 }
+            },
+            { new: true, upsert: true }
+        );
+
+        return res.status(200).json({
+            success: true,
+            slot_code: updated.slot_code,
+            version: updated.version
+        });
+    } catch (err) {
+        console.error('[SECURITY UPDATE ERRO]:', err);
+        return res.status(500).json({ success: false, error: 'Erro ao atualizar senha do setor.' });
+    }
+});
+
+// 5) Checar versão atual do setor (para o cache criptografado no app)
+app.get('/api/security/sector-version/:code', async (req, res) => {
+    try {
+        const slotCode = String(req.params.code || '').trim();
+        const sector = await SectorKey.findOne({ slot_code: slotCode }).select('version').lean();
+        if (!sector) {
+            return res.status(404).json({ success: false, version: -1 });
+        }
+        return res.status(200).json({ success: true, version: sector.version || 1 });
+    } catch (err) {
+        console.error('[SECURITY VERSION ERRO]:', err);
+        return res.status(500).json({ success: false, version: -1 });
+    }
+});
+
+// 6) Verificar senha de um setor específico (vínculo 1:1 estrito)
+app.post('/api/security/verify-sector', async (req, res) => {
+    try {
+        const slotCode = String(req.body?.slot_code || '').trim();
+        const label = String(req.body?.label || slotCode).trim();
+        const pin = String(req.body?.pin || '').trim();
+
+        if (!slotCode || !pin) {
+            return res.status(400).json({ authorized: false, error: 'Informe o setor e o PIN.' });
+        }
+
+        // Se o setor ainda não existir no banco, cria o slot vazio via $setOnInsert
+        const sector = await SectorKey.findOneAndUpdate(
+            { slot_code: slotCode },
+            {
+                $setOnInsert: {
+                    slot_code: slotCode,
+                    label,
+                    pinHash: "",
+                    remember: false,
+                    version: 1,
+                    updatedAt: new Date()
+                }
+            },
+            { new: true, upsert: true }
+        );
+
+        if (!sector.pinHash) {
+            return res.status(403).json({
+                authorized: false,
+                error: 'Este setor ainda não possui senha definida no painel admin.'
+            });
+        }
+
+        const ok = await bcrypt.compare(pin, sector.pinHash);
+        if (!ok) {
+            return res.status(403).json({ authorized: false, error: 'Senha incorreta para este setor.' });
+        }
+
+        const sectorToken = jwt.sign(
+            { role: 'sector_access', slot_code: slotCode, version: sector.version },
+            JWT_SECRET,
+            { expiresIn: '30d' }
+        );
+
+        return res.status(200).json({
+            authorized: true,
+            token: sectorToken,
+            version: sector.version || 1
+        });
+    } catch (err) {
+        console.error('[SECURITY VERIFY-SECTOR ERRO]:', err);
+        return res.status(500).json({ authorized: false, error: 'Erro ao validar senha do setor.' });
+    }
+});
 
 // ================= FIM DAS ROTAS =================
 

@@ -2134,30 +2134,43 @@ app.put('/api/security/sectors/:code', requireMasterSectorToken, async (req, res
     }
 });
 
-// 5) Checar versão atual do setor (para o cache criptografado no app)
+// 5) Checar versão atual do setor e se existe PIN configurado (para o app liberar sem teclado se estiver vazio)
 app.get('/api/security/sector-version/:code', async (req, res) => {
     try {
         const slotCode = String(req.params.code || '').trim();
-        const sector = await SectorKey.findOne({ slot_code: slotCode }).select('version').lean();
+        const sector = await SectorKey.findOne({ slot_code: slotCode })
+            .select('version pinHash')
+            .lean();
+
         if (!sector) {
-            return res.status(404).json({ success: false, version: -1 });
+            return res.status(200).json({
+                success: true,
+                has_pin: false,
+                version: 1
+            });
         }
-        return res.status(200).json({ success: true, version: sector.version || 1 });
+
+        const hasPin = Boolean(sector.pinHash && sector.pinHash.length > 0);
+        return res.status(200).json({
+            success: true,
+            has_pin: hasPin,
+            version: sector.version || 1
+        });
     } catch (err) {
         console.error('[SECURITY VERSION ERRO]:', err);
-        return res.status(500).json({ success: false, version: -1 });
+        return res.status(500).json({ success: false, has_pin: false, version: -1 });
     }
 });
 
-// 6) Verificar senha de um setor específico (vínculo 1:1 estrito)
+// 6) Verificar senha de um setor específico (se não tiver senha, libera direto)
 app.post('/api/security/verify-sector', async (req, res) => {
     try {
         const slotCode = String(req.body?.slot_code || '').trim();
         const label = String(req.body?.label || slotCode).trim();
         const pin = String(req.body?.pin || '').trim();
 
-        if (!slotCode || !pin) {
-            return res.status(400).json({ authorized: false, error: 'Informe o setor e o PIN.' });
+        if (!slotCode) {
+            return res.status(400).json({ authorized: false, error: 'Informe o setor.' });
         }
 
         // Se o setor ainda não existir no banco, cria o slot vazio via $setOnInsert
@@ -2177,11 +2190,17 @@ app.post('/api/security/verify-sector', async (req, res) => {
             { new: true, upsert: true }
         );
 
-        if (!sector.pinHash) {
-            return res.status(403).json({
-                authorized: false,
-                error: 'Este setor ainda não possui senha definida no painel admin.'
+        // Sem PIN definido no painel -> libera o fluxo normal
+        if (!sector.pinHash || sector.pinHash.length === 0) {
+            return res.status(200).json({
+                authorized: true,
+                token: "NO_PIN",
+                version: sector.version || 1
             });
+        }
+
+        if (!pin) {
+            return res.status(400).json({ authorized: false, error: 'Informe o PIN.' });
         }
 
         const ok = await bcrypt.compare(pin, sector.pinHash);

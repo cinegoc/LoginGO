@@ -2500,6 +2500,203 @@ app.post('/api/security/verify-sector', async (req, res) => {
     }
 });
 
+// ================= GERENCIAMENTO BUNNY.NET ACCOUNT API (PROTEGIDO: API_KEY + JWT + STUDIO) =================
+// Configure no Render: BUNNY_ACCOUNT_API_KEY = sua API Key principal da conta (Account Settings -> API)
+// Esta chave NUNCA é enviada ao aplicativo (não entra no /api/studio/sync-map).
+
+const BUNNY_API_BASE = "https://api.bunny.net";
+
+async function bunnyAccountRequest(endpoint, method = 'GET', body = null) {
+    const accountKey = (process.env.BUNNY_ACCOUNT_API_KEY || "").trim();
+    if (!accountKey) {
+        return {
+            ok: false,
+            status: 500,
+            data: { error: 'Variável BUNNY_ACCOUNT_API_KEY não configurada no servidor Render.' }
+        };
+    }
+
+    const options = {
+        method,
+        headers: {
+            'AccessKey': accountKey,
+            'Accept': 'application/json',
+            'Content-Type': 'application/json'
+        }
+    };
+
+    if (body !== null && method !== 'GET' && method !== 'HEAD') {
+        options.body = JSON.stringify(body);
+    }
+
+    const response = await fetch(`${BUNNY_API_BASE}${endpoint}`, options);
+    const rawText = await response.text();
+
+    let parsedData;
+    try {
+        parsedData = rawText ? JSON.parse(rawText) : { success: response.ok };
+    } catch {
+        parsedData = { raw: rawText };
+    }
+
+    return {
+        ok: response.ok,
+        status: response.status,
+        data: parsedData
+    };
+}
+
+// --- Faturamento e Saldo ---
+app.get('/api/admin/bunny/billing', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest('/billing', 'GET');
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY BILLING ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao consultar faturamento no bunny.net.' });
+    }
+});
+
+// --- Estatísticas e Gráficos (repassa query params: dateFrom, dateTo, pullZone, serverZoneId, hourly, etc.) ---
+app.get('/api/admin/bunny/statistics', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const query = new URLSearchParams(req.query).toString();
+        const endpoint = query ? `/statistics?${query}` : '/statistics';
+        const result = await bunnyAccountRequest(endpoint, 'GET');
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY STATISTICS ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao consultar estatísticas no bunny.net.' });
+    }
+});
+
+// --- Pull Zones (CDN) ---
+app.get('/api/admin/bunny/pullzone', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest('/pullzone', 'GET');
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY PULLZONE LIST ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao listar Pull Zones.' });
+    }
+});
+
+app.get('/api/admin/bunny/pullzone/:id', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest(`/pullzone/${encodeURIComponent(req.params.id)}`, 'GET');
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY PULLZONE GET ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao buscar Pull Zone.' });
+    }
+});
+
+app.post('/api/admin/bunny/pullzone', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest('/pullzone', 'POST', req.body);
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY PULLZONE CREATE ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao criar Pull Zone.' });
+    }
+});
+
+app.post('/api/admin/bunny/pullzone/:id', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest(`/pullzone/${encodeURIComponent(req.params.id)}`, 'POST', req.body);
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY PULLZONE UPDATE ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao atualizar Pull Zone.' });
+    }
+});
+
+app.delete('/api/admin/bunny/pullzone/:id', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest(`/pullzone/${encodeURIComponent(req.params.id)}`, 'DELETE');
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY PULLZONE DELETE ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao excluir Pull Zone.' });
+    }
+});
+
+app.post('/api/admin/bunny/pullzone/:id/purge', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest(`/pullzone/${encodeURIComponent(req.params.id)}/purgeCache`, 'POST');
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY PULLZONE PURGE ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao limpar cache da Pull Zone.' });
+    }
+});
+
+// --- Storage Zones ---
+app.get('/api/admin/bunny/storagezone', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest('/storagezone', 'GET');
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY STORAGEZONE LIST ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao listar Storage Zones.' });
+    }
+});
+
+app.get('/api/admin/bunny/storagezone/:id', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest(`/storagezone/${encodeURIComponent(req.params.id)}`, 'GET');
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY STORAGEZONE GET ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao buscar Storage Zone.' });
+    }
+});
+
+app.post('/api/admin/bunny/storagezone', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest('/storagezone', 'POST', req.body);
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY STORAGEZONE CREATE ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao criar Storage Zone.' });
+    }
+});
+
+app.post('/api/admin/bunny/storagezone/:id', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest(`/storagezone/${encodeURIComponent(req.params.id)}`, 'POST', req.body);
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY STORAGEZONE UPDATE ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao atualizar Storage Zone.' });
+    }
+});
+
+app.delete('/api/admin/bunny/storagezone/:id', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await bunnyAccountRequest(`/storagezone/${encodeURIComponent(req.params.id)}`, 'DELETE');
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY STORAGEZONE DELETE ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao excluir Storage Zone.' });
+    }
+});
+
+// --- Purge de URL específica ---
+app.post('/api/admin/bunny/purge', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const targetUrl = String(req.body?.url || req.query?.url || '').trim();
+        if (!targetUrl) {
+            return res.status(400).json({ error: 'Informe a URL para limpar o cache.' });
+        }
+        const result = await bunnyAccountRequest(`/purge?url=${encodeURIComponent(targetUrl)}`, 'POST');
+        return res.status(result.status).json(result.data);
+    } catch (err) {
+        console.error('[BUNNY PURGE URL ERRO]:', err);
+        return res.status(500).json({ error: 'Erro ao limpar cache da URL.' });
+    }
+});
+
 // ================= FIM DAS ROTAS =================
 
 server.listen(PORT, '0.0.0.0', () => {

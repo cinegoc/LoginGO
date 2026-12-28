@@ -57,6 +57,83 @@ function countActiveConnections(map) {
     return count;
 }
 
+// Helper: enriquece um reporte (ou lista) com os dados públicos do usuário
+async function enrichReportsWithUsers(reports) {
+    const isArray = Array.isArray(reports);
+    const list = isArray ? reports : [reports];
+
+    const userIds = [...new Set(
+        list
+            .map(r => (r && r.userId ? String(r.userId).trim() : ''))
+            .filter(id => mongoose.Types.ObjectId.isValid(id))
+    )];
+
+    const users = userIds.length > 0
+        ? await User.find({ _id: { $in: userIds } })
+            .select('name avatar email plan studio isOnline lastSeen')
+            .lean()
+        : [];
+
+    const userMap = new Map(users.map(u => [String(u._id), u]));
+
+    const enriched = list.map(r => {
+        const obj = r && typeof r.toObject === 'function' ? r.toObject() : { ...r };
+        const u = obj.userId ? userMap.get(String(obj.userId).trim()) : null;
+        obj.status = obj.status === 'resolved' ? 'resolved' : 'pending';
+        obj.user = u ? {
+            id: String(u._id),
+            name: u.name || 'Usuário',
+            avatar: u.avatar || '',
+            email: u.email || '',
+            plan: u.plan || 'FREE',
+            studio: Boolean(u.studio),
+            isOnline: Boolean(u.isOnline),
+            lastSeen: u.lastSeen || null
+        } : null;
+        return obj;
+    });
+
+    return isArray ? enriched : enriched[0];
+}
+
+// Helper: emite contadores de notificação (bolinha vermelha) em tempo real para Admin e/ou Usuário
+async function emitNotificationsUpdate(ioInstance, targetUserId = null) {
+    try {
+        const [adminUnreadMessages, pendingReports] = await Promise.all([
+            SupportMessage.countDocuments({ senderModel: 'user', status: { $ne: 'read' } }),
+            Report.countDocuments({ $or: [{ status: 'pending' }, { status: { $exists: false } }] })
+        ]);
+
+        ioInstance.to('admin_support_room').emit('notifications_updated', {
+            scope: 'admin',
+            unreadMessages: adminUnreadMessages,
+            pendingReports,
+            totalBadge: adminUnreadMessages + pendingReports,
+            updatedAt: new Date().toISOString()
+        });
+
+        if (targetUserId && mongoose.Types.ObjectId.isValid(targetUserId)) {
+            const uIdStr = String(targetUserId);
+            const userUnreadMessages = await SupportMessage.countDocuments({
+                userId: uIdStr,
+                senderModel: 'admin',
+                status: { $ne: 'read' }
+            });
+
+            ioInstance.to(`user_${uIdStr}`).emit('notifications_updated', {
+                scope: 'user',
+                userId: uIdStr,
+                unreadMessages: userUnreadMessages,
+                pendingReports: 0,
+                totalBadge: userUnreadMessages,
+                updatedAt: new Date().toISOString()
+            });
+        }
+    } catch (e) {
+        console.error('[Socket] Erro ao emitir notifications_updated:', e);
+    }
+}
+
 async function emitOnlineStats(ioInstance) {
     try {
         const onlineUsers = countActiveConnections(userActiveSockets);
@@ -79,7 +156,7 @@ async function emitOnlineStats(ioInstance) {
             User.countDocuments({ plan: 'VIP' }),
             User.countDocuments({ createdAt: { $gte: sevenDaysAgo } }),
             Playlist.countDocuments({}),
-            Report.countDocuments({}),
+            Report.countDocuments({ $or: [{ status: 'pending' }, { status: { $exists: false } }] }),
             Interaction.countDocuments({ type: 'LIKE' }),
             Interaction.countDocuments({ type: 'DISLIKE' })
         ]);
@@ -169,6 +246,7 @@ io.on('connection', (socket) => {
                     io.to(`user_${uIdStr}`).emit('user_status_changed', { userId: uIdStr, isOnline: true, lastSeen: "" });
                 }
                 await emitOnlineStats(io);
+                await emitNotificationsUpdate(io, uIdStr);
             } catch (e) {
                 console.error('[Socket] Erro ao atualizar status online do usuário:', e);
             }
@@ -202,16 +280,22 @@ io.on('connection', (socket) => {
                     });
                 }
                 await emitOnlineStats(io);
+                await emitNotificationsUpdate(io);
             } catch (e) {
                 console.error('[Socket] Erro ao atualizar status online do admin:', e);
             }
         } else {
             await emitOnlineStats(io);
+            await emitNotificationsUpdate(io);
         }
     });
 
     socket.on('request_online_stats', async () => {
         await emitOnlineStats(io);
+    });
+
+    socket.on('request_notifications', async (userId) => {
+        await emitNotificationsUpdate(io, userId || null);
     });
 
     socket.on('support_status', (data) => {
@@ -254,6 +338,7 @@ io.on('connection', (socket) => {
 
             io.to(`user_${uId}`).emit('messages_read', { userId: uId, status: 'read', readAt: now });
             io.to('admin_support_room').emit('messages_read', { userId: uId, status: 'read', readAt: now });
+            await emitNotificationsUpdate(io, uId);
         } catch (err) {
             console.error('[Socket] Erro ao marcar como lido via Socket:', err);
         }
@@ -296,10 +381,18 @@ io.on('connection', (socket) => {
         const { itemId, title, reason, userId } = data || {};
         try {
             if (itemId || reason) {
-                const newReport = await Report.create({ itemId, title, reason, userId });
-                io.to('admin_support_room').emit('new_report', newReport);
+                const newReport = await Report.create({
+                    itemId,
+                    title,
+                    reason,
+                    userId,
+                    status: 'pending'
+                });
+                const enriched = await enrichReportsWithUsers(newReport);
+                io.to('admin_support_room').emit('new_report', enriched);
                 io.to('admin_support_room').emit('ranking_updated', { reason: 'report', itemId: itemId || '' });
                 await emitOnlineStats(io);
+                await emitNotificationsUpdate(io);
             }
         } catch (err) {
             console.error('[Socket] Erro ao salvar reporte no banco:', err);
@@ -374,8 +467,20 @@ const ReportSchema = new mongoose.Schema({
     title: String,
     reason: String,
     userId: String,
+    status: { type: String, enum: ['pending', 'resolved'], default: 'pending' },
+    resolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    resolvedAt: { type: Date, default: null },
     createdAt: { type: Date, default: Date.now }
 });
+
+// Limpeza automática via MongoDB TTL: remove SOMENTE reportes concluídos após 14 dias (2 semanas)
+ReportSchema.index(
+    { resolvedAt: 1 },
+    {
+        expireAfterSeconds: 14 * 24 * 60 * 60,
+        partialFilterExpression: { status: 'resolved' }
+    }
+);
 
 const Report = mongoose.model('Report', ReportSchema);
 
@@ -1207,6 +1312,46 @@ app.delete('/admin/user/:id', auth, async (req, res) => {
     }
 });
 
+// ================= ROTA DE NOTIFICAÇÕES (BOLINHA VERMELHA — ADMIN E USUÁRIO) =================
+app.get('/api/notifications/summary', auth, async (req, res) => {
+    try {
+        const user = await User.findById(req.userId).select('studio').lean();
+        if (!user) return res.status(404).json({ error: 'Usuário não encontrado' });
+
+        if (user.studio === true) {
+            const [unreadMessages, pendingReports] = await Promise.all([
+                SupportMessage.countDocuments({ senderModel: 'user', status: { $ne: 'read' } }),
+                Report.countDocuments({ $or: [{ status: 'pending' }, { status: { $exists: false } }] })
+            ]);
+
+            return res.status(200).json({
+                success: true,
+                scope: 'admin',
+                unreadMessages,
+                pendingReports,
+                totalBadge: unreadMessages + pendingReports
+            });
+        }
+
+        const unreadMessages = await SupportMessage.countDocuments({
+            userId: req.userId,
+            senderModel: 'admin',
+            status: { $ne: 'read' }
+        });
+
+        return res.status(200).json({
+            success: true,
+            scope: 'user',
+            unreadMessages,
+            pendingReports: 0,
+            totalBadge: unreadMessages
+        });
+    } catch (err) {
+        console.error('Erro ao buscar resumo de notificações:', err);
+        return res.status(500).json({ error: 'Erro interno ao buscar notificações' });
+    }
+});
+
 // ================= ROTAS DE SUPORTE =================
 app.get('/support/messages/:targetUserId?', auth, async (req, res) => {
     try {
@@ -1285,9 +1430,10 @@ app.post('/support/message', auth, async (req, res) => {
         if (!sender) return res.status(404).json({ error: 'Usuário não encontrado' });
 
         const isAdmin = sender.studio === true;
+        const chatUserId = isAdmin ? targetUserId : senderId;
 
         const newMessage = await SupportMessage.create({
-            userId: isAdmin ? targetUserId : senderId,
+            userId: chatUserId,
             senderId,
             senderModel: isAdmin ? 'admin' : 'user',
             message,
@@ -1298,13 +1444,10 @@ app.post('/support/message', auth, async (req, res) => {
         const populatedMessage = await SupportMessage.findById(newMessage._id)
             .populate('senderId', 'name avatar email isOnline lastSeen');
 
-        if (isAdmin) {
-            io.to(`user_${targetUserId}`).emit('new_support_message', populatedMessage);
-            io.to('admin_support_room').emit('new_support_message', populatedMessage);
-        } else {
-            io.to(`user_${senderId}`).emit('new_support_message', populatedMessage);
-            io.to('admin_support_room').emit('new_support_message', populatedMessage);
-        }
+        io.to(`user_${chatUserId}`).emit('new_support_message', populatedMessage);
+        io.to('admin_support_room').emit('new_support_message', populatedMessage);
+
+        await emitNotificationsUpdate(io, chatUserId);
 
         return res.status(200).json({ success: true, message: populatedMessage });
     } catch (error) {
@@ -1332,6 +1475,7 @@ app.post('/support/read', auth, async (req, res) => {
 
         io.to(`user_${chatUserId}`).emit('messages_read', { userId: chatUserId, status: 'read', readAt: now });
         io.to('admin_support_room').emit('messages_read', { userId: chatUserId, status: 'read', readAt: now });
+        await emitNotificationsUpdate(io, chatUserId);
 
         return res.json({ success: true, readAt: now });
     } catch (err) {
@@ -1340,32 +1484,126 @@ app.post('/support/read', auth, async (req, res) => {
     }
 });
 
-// ================= ROTAS DE REPORTES =================
+// ================= ROTAS DE REPORTES (COMPLETO + TTL 14 DIAS + DADOS DO USUÁRIO) =================
+
+// Listar reportes (opcional: ?status=pending ou ?status=resolved)
 app.get('/api/reports', async (req, res) => {
     try {
-        const reports = await Report.find().sort({ createdAt: -1 });
-        return res.status(200).json({ success: true, reports });
+        const { status } = req.query;
+        const filter = {};
+        if (status === 'pending') {
+            filter.$or = [{ status: 'pending' }, { status: { $exists: false } }];
+        } else if (status === 'resolved') {
+            filter.status = 'resolved';
+        }
+
+        const [reports, pendingCount, resolvedCount] = await Promise.all([
+            Report.find(filter).sort({ createdAt: -1 }),
+            Report.countDocuments({ $or: [{ status: 'pending' }, { status: { $exists: false } }] }),
+            Report.countDocuments({ status: 'resolved' })
+        ]);
+
+        const enriched = await enrichReportsWithUsers(reports);
+
+        return res.status(200).json({
+            success: true,
+            count: enriched.length,
+            pendingCount,
+            resolvedCount,
+            reports: enriched
+        });
     } catch (err) {
         console.error('Erro ao listar reportes:', err);
         return res.status(500).json({ error: 'Erro interno ao listar reportes' });
     }
 });
 
+// Criar reporte (já enriquece com dados do usuário e notifica em tempo real)
 app.post('/api/report', async (req, res) => {
     try {
         const { itemId, title, reason, userId } = req.body;
-        const newReport = await Report.create({ itemId, title, reason, userId });
-        io.to('admin_support_room').emit('new_report', newReport);
+        const newReport = await Report.create({
+            itemId,
+            title,
+            reason,
+            userId,
+            status: 'pending'
+        });
+
+        const enriched = await enrichReportsWithUsers(newReport);
+
+        io.to('admin_support_room').emit('new_report', enriched);
         io.to('admin_support_room').emit('ranking_updated', { reason: 'report', itemId: itemId || '' });
         await emitOnlineStats(io);
+        await emitNotificationsUpdate(io);
 
-        return res.status(200).json({ success: true, message: 'Reporte salvo com sucesso!', report: newReport });
+        return res.status(200).json({
+            success: true,
+            message: 'Reporte salvo com sucesso!',
+            report: enriched
+        });
     } catch (err) {
         console.error('Erro ao processar reporte:', err);
         return res.status(500).json({ error: 'Erro interno ao salvar reporte' });
     }
 });
 
+// Concluir ou reabrir um reporte (concluídos expiram automaticamente após 14 dias via índice TTL)
+app.put('/api/reports/:id/resolve', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ error: 'ID de reporte inválido' });
+        }
+
+        const nextStatus = req.body?.status === 'pending' ? 'pending' : 'resolved';
+        const update = nextStatus === 'resolved'
+            ? { status: 'resolved', resolvedBy: req.userId, resolvedAt: new Date() }
+            : { status: 'pending', resolvedBy: null, resolvedAt: null };
+
+        const updated = await Report.findByIdAndUpdate(id, { $set: update }, { new: true });
+        if (!updated) {
+            return res.status(404).json({ error: 'Reporte não encontrado' });
+        }
+
+        const enriched = await enrichReportsWithUsers(updated);
+
+        io.to('admin_support_room').emit('report_updated', enriched);
+        io.to('admin_support_room').emit('ranking_updated', { reason: 'report_updated', itemId: updated.itemId || '' });
+        await emitOnlineStats(io);
+        await emitNotificationsUpdate(io);
+
+        return res.status(200).json({
+            success: true,
+            message: nextStatus === 'resolved' ? 'Reporte marcado como concluído!' : 'Reporte reaberto!',
+            report: enriched
+        });
+    } catch (err) {
+        console.error('Erro ao concluir/reabrir reporte:', err);
+        return res.status(500).json({ error: 'Erro interno ao atualizar reporte' });
+    }
+});
+
+// Limpar manualmente todos os reportes já concluídos
+app.delete('/api/reports/resolved/clear', auth, requireStudioAdmin, async (req, res) => {
+    try {
+        const result = await Report.deleteMany({ status: 'resolved' });
+        io.to('admin_support_room').emit('reports_cleared', { deleted: result.deletedCount });
+        await emitOnlineStats(io);
+        await emitNotificationsUpdate(io);
+
+        return res.status(200).json({
+            success: true,
+            deleted: result.deletedCount,
+            message: `${result.deletedCount} reporte(s) concluído(s) removido(s).`
+        });
+    } catch (err) {
+        console.error('Erro ao limpar reportes concluídos:', err);
+        return res.status(500).json({ error: 'Erro interno ao limpar reportes' });
+    }
+});
+
+// Deletar um reporte definitivamente do MongoDB
 app.delete('/api/reports/:id', async (req, res) => {
     try {
         const { id } = req.params;
@@ -1378,8 +1616,10 @@ app.delete('/api/reports/:id', async (req, res) => {
             return res.status(404).json({ error: 'Reporte não encontrado' });
         }
 
+        io.to('admin_support_room').emit('report_deleted', { id: String(deleted._id), itemId: deleted.itemId || '' });
         io.to('admin_support_room').emit('ranking_updated', { reason: 'report_deleted', itemId: deleted.itemId || '' });
         await emitOnlineStats(io);
+        await emitNotificationsUpdate(io);
 
         return res.status(200).json({ success: true, message: 'Reporte deletado com sucesso!' });
     } catch (err) {
@@ -1716,7 +1956,7 @@ app.get('/api/admin/interactions/ranking', auth, requireStudioAdmin, async (req,
             User.countDocuments({ plan: 'VIP' }),
             User.countDocuments({ createdAt: { $gte: sevenDaysAgo } }),
             Playlist.countDocuments({}),
-            Report.countDocuments({}),
+            Report.countDocuments({ $or: [{ status: 'pending' }, { status: { $exists: false } }] }),
             Interaction.aggregate([
                 {
                     $group: {
@@ -1747,7 +1987,8 @@ app.get('/api/admin/interactions/ranking', auth, requireStudioAdmin, async (req,
             Report.aggregate([
                 {
                     $match: {
-                        itemId: { $exists: true, $ne: null, $ne: "" }
+                        itemId: { $exists: true, $ne: null, $ne: "" },
+                        $or: [{ status: 'pending' }, { status: { $exists: false } }]
                     }
                 },
                 {

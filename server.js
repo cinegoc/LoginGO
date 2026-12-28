@@ -96,7 +96,7 @@ async function enrichReportsWithUsers(reports) {
     return isArray ? enriched : enriched[0];
 }
 
-// Helper: emite contadores de notificação (bolinha vermelha) em tempo real para Admin e/ou Usuário
+// Helper: emite contadores de notificação (bolinha vermelha / sininho) em tempo real para Admin e/ou Usuário
 async function emitNotificationsUpdate(ioInstance, targetUserId = null) {
     try {
         const [adminUnreadMessages, pendingReports] = await Promise.all([
@@ -108,24 +108,32 @@ async function emitNotificationsUpdate(ioInstance, targetUserId = null) {
             scope: 'admin',
             unreadMessages: adminUnreadMessages,
             pendingReports,
+            unreadNotifications: 0,
             totalBadge: adminUnreadMessages + pendingReports,
             updatedAt: new Date().toISOString()
         });
 
         if (targetUserId && mongoose.Types.ObjectId.isValid(targetUserId)) {
             const uIdStr = String(targetUserId);
-            const userUnreadMessages = await SupportMessage.countDocuments({
-                userId: uIdStr,
-                senderModel: 'admin',
-                status: { $ne: 'read' }
-            });
+            const [userUnreadMessages, userUnreadNotifications] = await Promise.all([
+                SupportMessage.countDocuments({
+                    userId: uIdStr,
+                    senderModel: 'admin',
+                    status: { $ne: 'read' }
+                }),
+                UserNotification.countDocuments({
+                    userId: uIdStr,
+                    read: false
+                })
+            ]);
 
             ioInstance.to(`user_${uIdStr}`).emit('notifications_updated', {
                 scope: 'user',
                 userId: uIdStr,
                 unreadMessages: userUnreadMessages,
+                unreadNotifications: userUnreadNotifications,
                 pendingReports: 0,
-                totalBadge: userUnreadMessages,
+                totalBadge: userUnreadMessages + userUnreadNotifications,
                 updatedAt: new Date().toISOString()
             });
         }
@@ -483,6 +491,27 @@ ReportSchema.index(
 );
 
 const Report = mongoose.model('Report', ReportSchema);
+
+// Notificações persistentes para o app do usuário (ex: reporte concluído pelo ADM)
+const UserNotificationSchema = new mongoose.Schema({
+    userId: { type: String, required: true, index: true },
+    type: { type: String, default: 'report_resolved' },
+    reportId: { type: String, default: '' },
+    itemId: { type: String, default: '' },
+    itemTitle: { type: String, default: '' },
+    reason: { type: String, default: '' },
+    message: { type: String, required: true },
+    adminId: { type: String, default: '' },
+    adminName: { type: String, default: 'Equipe Prime Studio' },
+    adminAvatar: { type: String, default: '' },
+    read: { type: Boolean, default: false },
+    createdAt: { type: Date, default: Date.now }
+});
+
+// Remove notificações do usuário automaticamente após 30 dias
+UserNotificationSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
+
+const UserNotification = mongoose.model('UserNotification', UserNotificationSchema);
 
 // Conexão com o Banco de Dados
 if (!MONGO_URL) {
@@ -1312,7 +1341,7 @@ app.delete('/admin/user/:id', auth, async (req, res) => {
     }
 });
 
-// ================= ROTA DE NOTIFICAÇÕES (BOLINHA VERMELHA — ADMIN E USUÁRIO) =================
+// ================= ROTA DE NOTIFICAÇÕES (BOLINHA VERMELHA / SININHO — ADMIN E USUÁRIO) =================
 app.get('/api/notifications/summary', auth, async (req, res) => {
     try {
         const user = await User.findById(req.userId).select('studio').lean();
@@ -1329,26 +1358,81 @@ app.get('/api/notifications/summary', auth, async (req, res) => {
                 scope: 'admin',
                 unreadMessages,
                 pendingReports,
+                unreadNotifications: 0,
                 totalBadge: unreadMessages + pendingReports
             });
         }
 
-        const unreadMessages = await SupportMessage.countDocuments({
-            userId: req.userId,
-            senderModel: 'admin',
-            status: { $ne: 'read' }
-        });
+        const [unreadMessages, unreadNotifications] = await Promise.all([
+            SupportMessage.countDocuments({
+                userId: req.userId,
+                senderModel: 'admin',
+                status: { $ne: 'read' }
+            }),
+            UserNotification.countDocuments({
+                userId: String(req.userId),
+                read: false
+            })
+        ]);
 
         return res.status(200).json({
             success: true,
             scope: 'user',
             unreadMessages,
+            unreadNotifications,
             pendingReports: 0,
-            totalBadge: unreadMessages
+            totalBadge: unreadMessages + unreadNotifications
         });
     } catch (err) {
         console.error('Erro ao buscar resumo de notificações:', err);
         return res.status(500).json({ error: 'Erro interno ao buscar notificações' });
+    }
+});
+
+// Lista as notificações do usuário comum (ícone de sininho)
+app.get('/api/notifications/user', auth, async (req, res) => {
+    try {
+        const uIdStr = String(req.userId);
+        const [notifications, unreadCount] = await Promise.all([
+            UserNotification.find({ userId: uIdStr }).sort({ createdAt: -1 }).limit(50).lean(),
+            UserNotification.countDocuments({ userId: uIdStr, read: false })
+        ]);
+
+        return res.status(200).json({
+            success: true,
+            unreadCount,
+            notifications
+        });
+    } catch (err) {
+        console.error('Erro ao listar notificações do usuário:', err);
+        return res.status(500).json({ error: 'Erro interno ao listar notificações' });
+    }
+});
+
+// Marca uma notificação específica (ou todas) do usuário como lida
+app.post('/api/notifications/user/read', auth, async (req, res) => {
+    try {
+        const uIdStr = String(req.userId);
+        const { notificationId } = req.body || {};
+
+        if (notificationId && mongoose.Types.ObjectId.isValid(notificationId)) {
+            await UserNotification.updateOne(
+                { _id: notificationId, userId: uIdStr },
+                { $set: { read: true } }
+            );
+        } else {
+            await UserNotification.updateMany(
+                { userId: uIdStr, read: false },
+                { $set: { read: true } }
+            );
+        }
+
+        await emitNotificationsUpdate(io, uIdStr);
+
+        return res.status(200).json({ success: true });
+    } catch (err) {
+        console.error('Erro ao marcar notificações como lidas:', err);
+        return res.status(500).json({ error: 'Erro interno ao atualizar notificações' });
     }
 });
 
@@ -1484,7 +1568,7 @@ app.post('/support/read', auth, async (req, res) => {
     }
 });
 
-// ================= ROTAS DE REPORTES (COMPLETO + TTL 14 DIAS + DADOS DO USUÁRIO) =================
+// ================= ROTAS DE REPORTES (COMPLETO + TTL 14 DIAS + DADOS DO USUÁRIO + NOTIFICAÇÃO AO USUÁRIO) =================
 
 // Listar reportes (opcional: ?status=pending ou ?status=resolved)
 app.get('/api/reports', async (req, res) => {
@@ -1548,7 +1632,7 @@ app.post('/api/report', async (req, res) => {
     }
 });
 
-// Concluir ou reabrir um reporte (concluídos expiram automaticamente após 14 dias via índice TTL)
+// Concluir ou reabrir um reporte (concluídos notificam o usuário com nome/avatar do ADM e expiram em 14 dias)
 app.put('/api/reports/:id/resolve', auth, requireStudioAdmin, async (req, res) => {
     try {
         const { id } = req.params;
@@ -1568,10 +1652,54 @@ app.put('/api/reports/:id/resolve', auth, requireStudioAdmin, async (req, res) =
 
         const enriched = await enrichReportsWithUsers(updated);
 
+        // Notifica o usuário que fez o reporte quando o status muda para 'resolved'
+        const targetUserId = updated.userId ? String(updated.userId).trim() : '';
+        if (nextStatus === 'resolved' && mongoose.Types.ObjectId.isValid(targetUserId)) {
+            const adminUser = await User.findById(req.userId).select('name avatar').lean();
+            const adminName = (adminUser && adminUser.name) ? adminUser.name : 'Equipe Prime Studio';
+            const adminAvatar = (adminUser && adminUser.avatar) ? adminUser.avatar : '';
+            const itemTitle = updated.title || 'conteúdo reportado';
+            const reasonText = updated.reason || '';
+
+            const message = reasonText
+                ? `Obrigado pelo seu reporte! O problema em "${itemTitle}" (${reasonText}) foi resolvido por ${adminName}.`
+                : `Obrigado pelo seu reporte! O problema em "${itemTitle}" foi resolvido por ${adminName}.`;
+
+            const notification = await UserNotification.create({
+                userId: targetUserId,
+                type: 'report_resolved',
+                reportId: String(updated._id),
+                itemId: updated.itemId || '',
+                itemTitle,
+                reason: reasonText,
+                message,
+                adminId: String(req.userId),
+                adminName,
+                adminAvatar,
+                read: false
+            });
+
+            io.to(`user_${targetUserId}`).emit('report_resolved_notification', {
+                _id: String(notification._id),
+                id: String(notification._id),
+                type: notification.type,
+                reportId: notification.reportId,
+                itemId: notification.itemId,
+                itemTitle: notification.itemTitle,
+                reason: notification.reason,
+                message: notification.message,
+                adminId: notification.adminId,
+                adminName: notification.adminName,
+                adminAvatar: notification.adminAvatar,
+                read: false,
+                createdAt: notification.createdAt
+            });
+        }
+
         io.to('admin_support_room').emit('report_updated', enriched);
         io.to('admin_support_room').emit('ranking_updated', { reason: 'report_updated', itemId: updated.itemId || '' });
         await emitOnlineStats(io);
-        await emitNotificationsUpdate(io);
+        await emitNotificationsUpdate(io, mongoose.Types.ObjectId.isValid(targetUserId) ? targetUserId : null);
 
         return res.status(200).json({
             success: true,
